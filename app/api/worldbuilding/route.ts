@@ -35,7 +35,7 @@ function parseJson(value: unknown, fallback: unknown = []) { try { return JSON.p
 async function readRun(runId: number) {
   const run = await env.DB.prepare(`SELECT id, project_id AS projectId, goal, brief_json AS briefJson, status, phase,
     decisions_json AS decisionsJson, questions_json AS questionsJson, step_count AS stepCount, created_at AS createdAt, updated_at AS updatedAt
-    FROM worldbuilding_runs WHERE id = ?`).bind(runId).first<Record<string, unknown>>();
+    FROM worldbuilding_runs WHERE id = ?`).bind(runId).first<{projectId:number; goal:string; phase:string; stepCount:number; briefJson:string; decisionsJson:string; questionsJson:string}>();
   if (!run) return null;
   const [tasks, drafts, messages] = await Promise.all([
     env.DB.prepare("SELECT id, position, title, description, status, result_summary AS resultSummary FROM worldbuilding_tasks WHERE run_id = ? ORDER BY position").bind(runId).all(),

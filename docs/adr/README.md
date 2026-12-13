@@ -13,4 +13,5 @@ ADR（Architecture Decision Record）用于记录会长期影响系统边界、�
 ## 索引
 
 - [0001：正史和核心线索采用审核后写入](0001-review-before-canon-write.md) — Accepted
+- [0002：分支独立存储与章节回溯](0002-independent-branches.md) — Accepted
 

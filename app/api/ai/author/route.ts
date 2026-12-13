@@ -122,7 +122,7 @@ export async function GET(request: Request) {
   try {
     const chapterId = Number(new URL(request.url).searchParams.get("chapterId"));
     if (!Number.isFinite(chapterId)) return Response.json({ error: "当前章节无效" }, { status: 400 });
-    const compiled = await compileContext(chapterId);
+    const compiled = await compileContext(chapterId, undefined, false);
     const settings = await env.DB.prepare(`SELECT ps.default_model AS defaultModel, ps.author_model AS authorModel,
       a.max_output_tokens AS maxOutputTokens FROM provider_settings ps LEFT JOIN agent_settings a ON a.agent_key = 'author' WHERE ps.id = 1`)
       .first<{ defaultModel: string; authorModel: string; maxOutputTokens: number }>();
@@ -168,7 +168,7 @@ export async function POST(request: Request) {
     const variants = [
       { reason: "configured", payload: prepared.payload },
       ...("reasoning_effort" in prepared.payload ? [{ reason: "removed reasoning_effort", payload: noReasoning }] : []),
-      ...(Boolean(prepared.payload.stream) ? [{ reason: "disabled streaming", payload: nonStreaming }] : []),
+      ...(prepared.payload.stream ? [{ reason: "disabled streaming", payload: nonStreaming }] : []),
     ];
     const attempts: { reason: string; outcome: string }[] = [];
     let usedPayload = prepared.payload;
@@ -205,7 +205,7 @@ export async function POST(request: Request) {
       async start(controller) {
         try {
           send(controller, { type: "meta", logId, model: prepared.model, context: { sections: prepared.compiled.sections, estimatedInputTokens: prepared.compiled.estimatedInputTokens, contextChars: prepared.compiled.contextChars, maxOutputTokens: prepared.agent.maxOutputTokens } });
-          if (!Boolean(usedPayload.stream)) {
+          if (!usedPayload.stream) {
             rawOutput = await extractNonStreaming(upstream);
             if (rawOutput) send(controller, { type: "delta", text: rawOutput });
           } else {

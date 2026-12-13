@@ -1,6 +1,8 @@
 import { env } from "cloudflare:workers";
 import { normalizeCodexCategory } from "../../codexTaxonomy";
 
+import { branchSchema, capture, branchAction, registerBooks, storyInfo } from "./branches";
+
 type Facts = { label: string; value: string }[];
 
 async function ensureDatabase() {
@@ -10,6 +12,7 @@ async function ensureDatabase() {
   await db.batch([
     db.prepare(`CREATE TABLE IF NOT EXISTS projects (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, genre TEXT NOT NULL DEFAULT '悬疑幻想', premise TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)`),
     db.prepare(`CREATE TABLE IF NOT EXISTS chapters (id INTEGER PRIMARY KEY AUTOINCREMENT, project_id INTEGER NOT NULL, chapter_number INTEGER NOT NULL, title TEXT NOT NULL, body TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'draft', word_count INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, FOREIGN KEY(project_id) REFERENCES projects(id))`),
+    ...branchSchema(),
     db.prepare(`CREATE TABLE IF NOT EXISTS codex_entries (id INTEGER PRIMARY KEY AUTOINCREMENT, project_id INTEGER NOT NULL, category TEXT NOT NULL, name TEXT NOT NULL, summary TEXT NOT NULL DEFAULT '', visibility TEXT NOT NULL DEFAULT 'author', facts_json TEXT NOT NULL DEFAULT '[]', source TEXT NOT NULL DEFAULT '用户创建的世界硬设定', revision INTEGER NOT NULL DEFAULT 1, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, FOREIGN KEY(project_id) REFERENCES projects(id))`),
     db.prepare(`CREATE TABLE IF NOT EXISTS plot_threads (id INTEGER PRIMARY KEY AUTOINCREMENT, project_id INTEGER NOT NULL, title TEXT NOT NULL, hidden_truth TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'planned', last_advanced_chapter INTEGER NOT NULL DEFAULT 0, payoff_window TEXT NOT NULL DEFAULT '未设定', FOREIGN KEY(project_id) REFERENCES projects(id))`),
     db.prepare(`CREATE TABLE IF NOT EXISTS idea_cards (id INTEGER PRIMARY KEY AUTOINCREMENT, project_id INTEGER NOT NULL, title TEXT NOT NULL, summary TEXT NOT NULL, risk TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, FOREIGN KEY(project_id) REFERENCES projects(id))`),
@@ -40,9 +43,9 @@ async function ensureDatabase() {
   const chapterIdeaColumns = await db.prepare("PRAGMA table_info(chapter_ideas)").all<{ name: string }>();
   if (!chapterIdeaColumns.results.some((column) => column.name === "kind")) await db.prepare("ALTER TABLE chapter_ideas ADD COLUMN kind TEXT NOT NULL DEFAULT 'idea'").run();
 
-  const row = await db.prepare("SELECT id FROM projects LIMIT 1").first<{ id: number }>();
+  await registerBooks();
+  const row = await db.prepare("SELECT project_id AS id FROM story_branches WHERE is_main=1 ORDER BY project_id LIMIT 1").first<{ id: number }>();
   if (row) {
-    await ensureChapterIdeas(row.id);
     return row.id;
   }
 
@@ -66,6 +69,7 @@ async function ensureDatabase() {
     db.prepare("INSERT INTO idea_cards (project_id, title, summary, risk) VALUES (?, '苏砚先说了谎', '苏砚声称从未去过天文台，却准确说出内部楼梯数量，林默选择暂不拆穿。', '需要避免把苏砚写得过于可疑。')").bind(projectId),
   ]);
   await ensureChapterIdeas(projectId);
+  await registerBooks();
   await db.prepare("PRAGMA optimize").run();
   return projectId;
 }
@@ -86,16 +90,16 @@ async function getWorkspace(projectId: number) {
   const existingCategories = await db.prepare("SELECT id, category, name, summary FROM codex_entries WHERE project_id = ?").bind(projectId).all<{ id: number; category: string; name: string; summary: string }>();
   const categoryUpdates = existingCategories.results.map((entry) => ({ id: entry.id, category: normalizeCodexCategory(entry.category, entry.name, entry.summary), previous: entry.category })).filter((entry) => entry.category !== entry.previous);
   if (categoryUpdates.length) await db.batch(categoryUpdates.map((entry) => db.prepare("UPDATE codex_entries SET category = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?").bind(entry.category, entry.id)));
-  const [project, projects, chapters, codex, threads, ideas, chapterIdeas, chapterMemories, storySummaries] = await Promise.all([
+  const [project, projects, chapters, codex, threads, story, chapterIdeas, chapterMemories, storySummaries] = await Promise.all([
     db.prepare("SELECT id, title, genre FROM projects WHERE id = ?").bind(projectId).first(),
     db.prepare(`SELECT p.id, p.title, p.genre, p.premise, p.created_at AS createdAt,
       COUNT(c.id) AS chapterCount, COALESCE(SUM(c.word_count), 0) AS wordCount
-      FROM projects p LEFT JOIN chapters c ON c.project_id = p.id
+      FROM projects p JOIN story_branches b ON b.project_id=p.id AND b.is_main=1 LEFT JOIN chapters c ON c.project_id = p.id
       GROUP BY p.id ORDER BY p.created_at DESC, p.id DESC`).all(),
     db.prepare("SELECT id, chapter_number AS chapterNumber, title, body, status, word_count AS wordCount FROM chapters WHERE project_id = ? ORDER BY chapter_number").bind(projectId).all(),
     db.prepare("SELECT id, category, name, summary, visibility, facts_json AS factsJson, source FROM codex_entries WHERE project_id = ? ORDER BY id").bind(projectId).all(),
     db.prepare("SELECT id, title, hidden_truth AS hiddenTruth, status, last_advanced_chapter AS lastAdvancedChapter, payoff_window AS payoffWindow FROM plot_threads WHERE project_id = ? ORDER BY id").bind(projectId).all(),
-    db.prepare("SELECT id, title, summary, risk FROM idea_cards WHERE project_id = ? ORDER BY id DESC LIMIT 5").bind(projectId).all(),
+    storyInfo(projectId),
     db.prepare("SELECT id, chapter_id AS chapterId, source_idea_id AS sourceIdeaId, kind, title, content, position FROM chapter_ideas WHERE project_id = ? ORDER BY chapter_id, position").bind(projectId).all(),
     db.prepare("SELECT id, chapter_id AS chapterId, chapter_number AS chapterNumber, summary, events_json AS eventsJson, entities_json AS entitiesJson, state_changes_json AS stateChangesJson, knowledge_changes_json AS knowledgeChangesJson, thread_updates_json AS threadUpdatesJson, unresolved_json AS unresolvedJson, keywords_json AS keywordsJson FROM chapter_memories WHERE project_id = ? ORDER BY chapter_number").bind(projectId).all<Record<string, unknown>>(),
     db.prepare("SELECT id, level, group_key AS groupKey, title, start_chapter AS startChapter, end_chapter AS endChapter, summary, entities_json AS entitiesJson, keywords_json AS keywordsJson FROM story_summaries WHERE project_id = ? ORDER BY level, start_chapter").bind(projectId).all<Record<string, unknown>>(),
@@ -106,7 +110,7 @@ async function getWorkspace(projectId: number) {
     chapters: chapters.results,
     codex: codex.results.map((entry) => ({ ...entry, facts: JSON.parse(String(entry.factsJson)) as Facts, factsJson: undefined })),
     threads: threads.results,
-    ideas: ideas.results.reverse(),
+    ...story,
     chapterIdeas: chapterIdeas.results,
     chapterMemories: chapterMemories.results.map((item) => ({ ...item, events: JSON.parse(String(item.eventsJson)), entities: JSON.parse(String(item.entitiesJson)), stateChanges: JSON.parse(String(item.stateChangesJson)), knowledgeChanges: JSON.parse(String(item.knowledgeChangesJson)), threadUpdates: JSON.parse(String(item.threadUpdatesJson)), unresolved: JSON.parse(String(item.unresolvedJson)), keywords: JSON.parse(String(item.keywordsJson)), eventsJson: undefined, entitiesJson: undefined, stateChangesJson: undefined, knowledgeChangesJson: undefined, threadUpdatesJson: undefined, unresolvedJson: undefined, keywordsJson: undefined })),
     storySummaries: storySummaries.results.map((item) => ({ ...item, entities: JSON.parse(String(item.entitiesJson)), keywords: JSON.parse(String(item.keywordsJson)), entitiesJson: undefined, keywordsJson: undefined })),
@@ -137,53 +141,21 @@ export async function POST(request: Request) {
       const genre = String(input.genre ?? "未分类").trim().slice(0, 80) || "未分类";
       const premise = String(input.premise ?? "").trim().slice(0, 4000);
       if (!title) return Response.json({ error: "小说名称不能为空" }, { status: 400 });
-      const created = await db.prepare("INSERT INTO projects (title, genre, premise) VALUES (?, ?, ?) RETURNING id").bind(title, genre, premise).first<{ id: number }>();
-      if (!created?.id) throw new Error("新建小说失败");
-      const chapter = await db.prepare("INSERT INTO chapters (project_id, chapter_number, title, body, status, word_count) VALUES (?, 1, '第一章', '', 'draft', 0) RETURNING id").bind(created.id).first<{ id: number }>();
-      await db.prepare("INSERT INTO codex_entries (project_id, category, name, summary, visibility, facts_json, source) VALUES (?, '世界总览', '世界观总览', ?, 'author', '[]', '新建小说时创建的初始条目')")
-        .bind(created.id, premise || "这套世界的核心设定尚待搭建。可以从右侧图书管理员开始共同完善。")
-        .run();
-      await db.prepare("PRAGMA optimize").run();
-      return Response.json({ ok: true, projectId: created.id, chapterId: chapter?.id });
-    }
-
-    const requestedId = Number(input.projectId);
-    const selected = Number.isFinite(requestedId) ? await db.prepare("SELECT id FROM projects WHERE id = ?").bind(requestedId).first<{ id: number }>() : null;
-    const projectId = selected?.id ?? fallbackId;
-
-    if (action === "renameProject") {
-      if (!selected) return Response.json({ error: "找不到要更名的小说" }, { status: 404 });
-      const title = String(input.title ?? "").trim().slice(0, 120);
-      if (!title) return Response.json({ error: "小说名称不能为空" }, { status: 400 });
-      await db.prepare("UPDATE projects SET title = ? WHERE id = ?").bind(title, projectId).run();
-      return Response.json({ ok: true, projectId, title });
-    }
-
-    if (action === "deleteProject") {
-      if (!selected) return Response.json({ error: "找不到要删除的小说" }, { status: 404 });
-      const count = await db.prepare("SELECT COUNT(*) AS total FROM projects").first<{ total: number }>();
-      if (Number(count?.total ?? 0) <= 1) return Response.json({ error: "至少需要保留一本小说" }, { status: 400 });
-      const next = await db.prepare("SELECT id FROM projects WHERE id <> ? ORDER BY created_at DESC, id DESC LIMIT 1").bind(projectId).first<{ id: number }>();
-      if (!next?.id) return Response.json({ error: "没有可切换的小说" }, { status: 400 });
-      await db.batch([
-        db.prepare("DELETE FROM worldbuilding_messages WHERE run_id IN (SELECT id FROM worldbuilding_runs WHERE project_id = ?)").bind(projectId),
-        db.prepare("DELETE FROM worldbuilding_tasks WHERE run_id IN (SELECT id FROM worldbuilding_runs WHERE project_id = ?)").bind(projectId),
-        db.prepare("DELETE FROM worldbuilding_drafts WHERE project_id = ?").bind(projectId),
-        db.prepare("DELETE FROM worldbuilding_runs WHERE project_id = ?").bind(projectId),
-        db.prepare("DELETE FROM chapter_ideas WHERE project_id = ?").bind(projectId),
-        db.prepare("DELETE FROM canon_changes WHERE project_id = ?").bind(projectId),
-        db.prepare("DELETE FROM chapter_memories WHERE project_id = ?").bind(projectId),
-        db.prepare("DELETE FROM story_summaries WHERE project_id = ?").bind(projectId),
-        db.prepare("DELETE FROM ai_call_logs WHERE project_id = ?").bind(projectId),
-        db.prepare("DELETE FROM plot_threads WHERE project_id = ?").bind(projectId),
-        db.prepare("DELETE FROM codex_entries WHERE project_id = ?").bind(projectId),
-        db.prepare("DELETE FROM idea_cards WHERE project_id = ?").bind(projectId),
-        db.prepare("DELETE FROM chapters WHERE project_id = ?").bind(projectId),
-        db.prepare("DELETE FROM projects WHERE id = ?").bind(projectId),
+      // Register the book in the same transaction so an opening tab cannot
+      // mistake a partially created project for an old, unregistered book.
+      const [created, chapter] = await db.batch<{ id: number }>([
+        db.prepare("INSERT INTO projects (title,genre,premise) VALUES (?,?,?) RETURNING id").bind(title,genre,premise),
+        db.prepare("INSERT INTO chapters (project_id,chapter_number,title) VALUES ((SELECT MAX(id) FROM projects),1,'第一章') RETURNING id"),
+        db.prepare("INSERT INTO codex_entries (project_id,category,name,summary,source) VALUES ((SELECT MAX(id) FROM projects),'世界总览','世界观总览',?,'新建小说时创建的初始条目')")
+          .bind(premise || "这套世界的核心设定尚待搭建。可以从右侧图书管理员开始共同完善。"),
+        db.prepare("INSERT INTO story_branches(project_id,book_id,name,is_main) SELECT MAX(id),MAX(id),'主线',1 FROM projects"),
       ]);
-      await db.prepare("PRAGMA optimize").run();
-      return Response.json({ ok: true, nextProjectId: next.id });
+      return Response.json({ ok:true, projectId:created.results[0].id, chapterId:chapter.results[0].id });
     }
+
+    const projectId = Number(input.projectId ?? fallbackId);
+    const handled = await branchAction(action, projectId, input);
+    if (handled) return handled;
 
     if (action === "createChapter") {
       const latest = await db.prepare("SELECT COALESCE(MAX(chapter_number), 0) AS chapterNumber FROM chapters WHERE project_id = ?").bind(projectId).first<{ chapterNumber: number }>();
@@ -195,8 +167,9 @@ export async function POST(request: Request) {
 
     if (action === "saveChapter") {
       const body = String(input.body ?? "");
-      await db.prepare("UPDATE chapters SET title = ?, body = ?, word_count = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND project_id = ?")
+      const saved = await db.prepare("UPDATE chapters SET title = ?, body = ?, word_count = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND project_id = ? AND NOT EXISTS (SELECT 1 FROM branch_points p WHERE p.project_id=chapters.project_id AND p.chapter_number=chapters.chapter_number AND p.kind='chapter')")
         .bind(String(input.title ?? "未命名章节"), body, body.replace(/\s/g, "").length, Number(input.chapterId), projectId).run();
+      if (!saved.meta.changes) return Response.json({ error: "该章节已确认或不存在，请从回溯点重写" }, { status: 409 });
       return Response.json({ ok: true });
     }
 
@@ -230,6 +203,10 @@ export async function POST(request: Request) {
       if (!memory || !stage || !novel) return Response.json({ error: "请先生成并确认本章的记忆结算" }, { status: 400 });
       const chapterRow = await db.prepare("SELECT chapter_number AS chapterNumber FROM chapters WHERE id = ? AND project_id = ?").bind(chapterId, projectId).first<{ chapterNumber: number }>();
       if (!chapterRow) return Response.json({ error: "找不到当前章节" }, { status: 404 });
+      const previous = await db.prepare("SELECT MAX(chapter_number) AS last FROM branch_points WHERE project_id=? AND kind='chapter'").bind(projectId).first<{last:number|null}>();
+      if ((previous?.last ?? 0) >= chapterRow.chapterNumber || await db.prepare("SELECT 1 FROM chapters WHERE project_id=? AND ((chapter_number<? AND status<>'canon') OR (chapter_number>? AND status='canon'))").bind(projectId, chapterRow.chapterNumber, chapterRow.chapterNumber).first()) {
+        return Response.json({ error: "请按章节顺序确认正史。修改已确认的剧情请从回溯点重写。" }, { status: 409 });
+      }
       const summary = String(memory.summary ?? "").trim().slice(0, 12000);
       if (!summary) return Response.json({ error: "章节摘要不能为空" }, { status: 400 });
       const json = (value: unknown, limit = 100) => JSON.stringify(Array.isArray(value) ? value.slice(0, limit) : []);
@@ -263,6 +240,7 @@ export async function POST(request: Request) {
           : db.prepare("UPDATE plot_threads SET status = ?, last_advanced_chapter = ? WHERE id = ? AND project_id = ?").bind(status, chapterRow.chapterNumber, threadId, projectId)];
       });
       await db.batch([
+        ...(!previous?.last ? capture(projectId, "start", "首章结算前", chapterRow.chapterNumber) : []),
         db.prepare("UPDATE chapters SET title = ?, body = ?, status = 'canon', word_count = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND project_id = ?").bind(title, body, body.replace(/\s/g, "").length, chapterId, projectId),
         db.prepare("INSERT INTO canon_changes (project_id, chapter_id, change_type, description, evidence) VALUES (?, ?, '章节确认', ?, ?)").bind(projectId, chapterId, `《${title}》已确认进入正史`, body.slice(-160)),
         db.prepare(`INSERT INTO chapter_memories (project_id, chapter_id, chapter_number, summary, events_json, entities_json, state_changes_json, knowledge_changes_json, thread_updates_json, unresolved_json, keywords_json, search_text)
@@ -278,40 +256,36 @@ export async function POST(request: Request) {
           ON CONFLICT(project_id, level, group_key) DO UPDATE SET end_chapter = excluded.end_chapter, summary = excluded.summary, entities_json = excluded.entities_json, keywords_json = excluded.keywords_json, updated_at = CURRENT_TIMESTAMP`)
           .bind(projectId, chapterRow.chapterNumber, String(novel.summary ?? "").slice(0, 30000), json(novel.entities), json(novel.keywords)),
         ...threadChanges,
+        ...capture(projectId, "chapter", title, chapterRow.chapterNumber),
       ]);
       return Response.json({ ok: true });
     }
 
-    if (action === "generateIdeas") {
-      const focus = String(input.message ?? "本章冲突").slice(0, 80);
-      const cards = [
-        ["让线索先误导", `围绕“${focus}”，让星图先指向一条合理但不完整的解释，结尾再出现无法解释的偏差。`, "误导必须公平，正文里要留下可回看的真证据。"],
-        ["用关系承载悬疑", "把关键发现放在林默与苏砚的对话缝隙里：信息推进一格，信任后退一格。", "需控制潜台词，避免人物为了悬疑而故意不说人话。"],
-        ["让地点成为证人", "旧天文台保留着父亲行动过的物理痕迹；不出现说明文字，只让空间细节自行作证。", "氛围容易压过情节，需要一个明确的章末决定。"],
-      ];
-      for (const card of cards) await db.prepare("INSERT INTO idea_cards (project_id, title, summary, risk) VALUES (?, ?, ?, ?)").bind(projectId, ...card).run();
-      const ideas = await db.prepare("SELECT id, title, summary, risk FROM idea_cards WHERE project_id = ? ORDER BY id").bind(projectId).all();
-      return Response.json({ ideas: ideas.results, reply: "我把你的重点和现有伏笔对照了一遍。这三条路都不会提前揭晓父亲的真相，可以单选，也可以把第二条的人物张力并入第三条。" });
-    }
-
-    if (action === "clearIdeaContext") {
-      await db.batch([
-        db.prepare("UPDATE chapter_ideas SET source_idea_id = NULL, kind = CASE WHEN kind = 'idea' THEN 'manual' ELSE kind END WHERE project_id = ?").bind(projectId),
-        db.prepare("DELETE FROM idea_cards WHERE project_id = ?").bind(projectId),
-      ]);
-      await db.prepare("PRAGMA optimize").run();
-      return Response.json({ ok: true });
-    }
-
-    if (action === "saveChapterIdeas") {
+    if (["saveIdeaSession","clearIdeaContext","saveChapterIdeas"].includes(action)) {
       const chapterId = Number(input.chapterId);
-      const items = Array.isArray(input.items) ? input.items.slice(0, 24) as Record<string, unknown>[] : [];
-      await db.prepare("DELETE FROM chapter_ideas WHERE project_id = ? AND chapter_id = ?").bind(projectId, chapterId).run();
-      if (items.length > 0) {
-        await db.batch(items.map((item, position) => db.prepare("INSERT INTO chapter_ideas (project_id, chapter_id, source_idea_id, kind, title, content, position) VALUES (?, ?, ?, ?, ?, ?, ?)")
-          .bind(projectId, chapterId, item.sourceIdeaId == null ? null : Number(item.sourceIdeaId), ["outline", "manual"].includes(String(item.kind)) ? String(item.kind) : "idea", String(item.title ?? "未命名 idea").slice(0, 120), String(item.content ?? "").slice(0, 8000), position)));
+      if (!await db.prepare("SELECT 1 FROM chapters WHERE id=? AND project_id=?").bind(chapterId,projectId).first()) {
+        return Response.json({ error: "本分支没有该章节" }, { status: 404 });
       }
-      await db.prepare("PRAGMA optimize").run();
+      if (action === "saveIdeaSession") {
+        const messages = Array.isArray(input.messages) ? input.messages : [];
+        await db.prepare("INSERT INTO idea_sessions(chapter_id,messages_json) VALUES (?,?) ON CONFLICT(chapter_id) DO UPDATE SET messages_json=excluded.messages_json").bind(chapterId,JSON.stringify(messages)).run();
+        return Response.json({ ok:true });
+      }
+      if (action === "clearIdeaContext") {
+        await db.prepare("DELETE FROM idea_sessions WHERE chapter_id=?").bind(chapterId).run();
+        return Response.json({ ok:true });
+      }
+      const items = Array.isArray(input.items) ? input.items as Record<string, unknown>[] : [];
+      if (items.length>100) return Response.json({ error: "本章写作块不能超过 100 个" }, { status: 400 });
+      const ids = items.flatMap((item) => item.sourceIdeaId == null ? [] : [Number(item.sourceIdeaId)]);
+      if (ids.length && await db.prepare("SELECT 1 FROM json_each(?) WHERE value NOT IN (SELECT id FROM idea_cards WHERE project_id=?)").bind(JSON.stringify(ids),projectId).first()) {
+        return Response.json({ error: "不能跨分支引用点子" }, { status: 400 });
+      }
+      await db.batch([
+        db.prepare("DELETE FROM chapter_ideas WHERE project_id=? AND chapter_id=?").bind(projectId,chapterId),
+        ...items.map((item, position) => db.prepare("INSERT INTO chapter_ideas (project_id, chapter_id, source_idea_id, kind, title, content, position) VALUES (?, ?, ?, ?, ?, ?, ?)")
+          .bind(projectId, chapterId, item.sourceIdeaId == null ? null : Number(item.sourceIdeaId), ["outline", "manual"].includes(String(item.kind)) ? String(item.kind) : "idea", String(item.title ?? "未命名 idea").slice(0, 120), String(item.content ?? ""), position)),
+      ]);
       return Response.json({ ok: true });
     }
 

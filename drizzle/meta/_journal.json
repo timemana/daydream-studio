@@ -71,6 +71,13 @@
       "when": 1786895841303,
       "tag": "0009_gorgeous_silver_fox",
       "breakpoints": true
+    },
+    {
+      "idx": 10,
+      "version": "6",
+      "when": 1797143999701,
+      "tag": "0010_independent_branches",
+      "breakpoints": true
     }
   ]
 }

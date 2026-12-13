@@ -1,34 +1,6 @@
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
-import { resolve, dirname } from "node:path";
 import test from "node:test";
-import { createContext, SourceTextModule, SyntheticModule } from "node:vm";
-import ts from "typescript";
-
-// Load the real handlers with an isolated D1 binding and a local model stub.
-async function loadApplication(db, fetch) {
-  const context = createContext({ Request, Response, ReadableStream, TextEncoder, TextDecoder, AbortController, URL, fetch });
-  const modules = new Map();
-  async function load(path) {
-    if (modules.has(path)) return modules.get(path);
-    if (path === "cloudflare:workers") {
-      const module = new SyntheticModule(["env"], function () { this.setExport("env", { DB: db }); }, { context });
-      modules.set(path, module);
-      return module;
-    }
-    const source = await readFile(path, "utf8");
-    const { outputText } = ts.transpileModule(source, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext } });
-    const module = new SourceTextModule(outputText, { context, identifier: path });
-    modules.set(path, module);
-    await module.link((specifier) => load(specifier === "cloudflare:workers" ? specifier : resolve(dirname(path), `${specifier}.ts`)));
-    return module;
-  }
-  return async (path) => {
-    const module = await load(resolve(path));
-    if (module.status !== "evaluated") await module.evaluate();
-    return module.namespace;
-  };
-}
+import { loadApplication } from "./application.mjs";
 
 function database(stream) {
   const writes = [];

@@ -1,5 +1,5 @@
 import { sql } from "drizzle-orm";
-import { index, integer, real, sqliteTable, text, uniqueIndex } from "drizzle-orm/sqlite-core";
+import { index, integer, primaryKey, real, sqliteTable, text, uniqueIndex } from "drizzle-orm/sqlite-core";
 
 export const projects = sqliteTable("projects", {
   id: integer("id").primaryKey({ autoIncrement: true }),
@@ -19,6 +19,42 @@ export const chapters = sqliteTable("chapters", {
   wordCount: integer("word_count").notNull().default(0),
   updatedAt: text("updated_at").notNull().default(sql`CURRENT_TIMESTAMP`),
 }, (table) => [uniqueIndex("idx_chapters_project_number").on(table.projectId, table.chapterNumber)]);
+
+// Each branch has its own project. bookId groups siblings and is not a parent reference.
+export const storyBranches = sqliteTable("story_branches", {
+  projectId: integer("project_id").primaryKey().references(() => projects.id, { onDelete: "cascade" }),
+  bookId: integer("book_id").notNull(),
+  name: text("name").notNull(),
+  note: text("note").notNull().default(""),
+  origin: text("origin").notNull().default(""),
+  isMain: integer("is_main").notNull().default(0),
+}, (t) => [uniqueIndex("idx_branch_name").on(t.bookId, t.name),
+  uniqueIndex("idx_book_main").on(t.bookId).where(sql`is_main = 1`)]);
+
+export const branchPoints = sqliteTable("branch_points", {
+  projectId: integer("project_id").notNull().references(() => projects.id, { onDelete: "cascade" }),
+  seq: integer("seq").notNull(),
+  kind: text("kind").notNull(),
+  chapterNumber: integer("chapter_number").notNull(),
+  label: text("label").notNull(),
+  createdAt: text("created_at").notNull().default(sql`CURRENT_TIMESTAMP`),
+}, (t) => [primaryKey({ columns: [t.projectId, t.seq] }),
+  uniqueIndex("idx_point_chapter").on(t.projectId, t.chapterNumber).where(sql`kind = 'chapter'`)]);
+
+export const pointRecords = sqliteTable("point_records", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  projectId: integer("project_id").notNull().references(() => projects.id, { onDelete: "cascade" }),
+  seq: integer("seq").notNull(),
+  kind: text("kind").notNull(),
+  chapterNumber: integer("chapter_number").notNull().default(0),
+  payload: text("payload").notNull(),
+}, (t) => [index("idx_point_records").on(t.projectId, t.seq, t.kind)]);
+
+export const ideaSessions = sqliteTable("idea_sessions", {
+  chapterId: integer("chapter_id").primaryKey().references(() => chapters.id, { onDelete: "cascade" }),
+  messagesJson: text("messages_json").notNull().default("[]"),
+  candidatesJson: text("candidates_json").notNull().default("[]"),
+});
 
 export const codexEntries = sqliteTable("codex_entries", {
   id: integer("id").primaryKey({ autoIncrement: true }),
