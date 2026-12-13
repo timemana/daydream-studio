@@ -2,6 +2,7 @@
 
 import { type ChangeEvent, useEffect, useMemo, useRef, useState } from "react";
 import { WorldbuilderStudio } from "./WorldbuilderStudio";
+import { partialJsonString, readAgentResponse } from "./aiStream";
 import { CODEX_ROOTS, CODEX_ROOT_ICONS } from "./codexTaxonomy";
 
 type Chapter = { id: number; chapterNumber: number; title: string; body: string; status: "draft" | "canon"; wordCount: number };
@@ -38,7 +39,7 @@ type AiSettings = {
 const defaultAgentConfigs: Record<AgentKey, AgentConfig> = {
   idea: { systemPrompt: "你是点子王，一位擅长长篇小说策划的创意伙伴。你的任务是与作者讨论本章可能的写法，提出多个彼此有明显差异的 idea，并说明冲突、人物变化、伏笔推进、优点与风险。你可以读取世界百科和正史，但不能擅自修改它们。不要替作者做最终决定。", temperature: 1, reasoningEffort: "medium", maxOutputTokens: 4096, stream: true },
   author: { systemPrompt: "你是作者 AI，负责依据用户确认的有序写作块、章节写作要求和编译后的正史上下文撰写小说正文。优先遵循本章脉络中的事件顺序、人物行动、转折与章末落点，再吸收后续 idea 块的局部创意。严格遵守世界硬规则、人物知识边界和 POV，不得擅自回收未选中的伏笔，不得把草稿推断写成既定事实。优先写具体场景、动作、感官和潜台词，避免解释性总结。", temperature: 0.8, reasoningEffort: "high", maxOutputTokens: 8192, stream: true },
-  librarian: { systemPrompt: "你是目标驱动的世界百科图书管理员 Agent，负责读取、构建和维护小说世界设定。你会根据任务规模制定计划，主动核对百科、正史记忆与伏笔，产生可审核的多词条变更草稿。你可以在用户明确授权后将草稿写入正式百科；未获得授权前不得写入。", temperature: 0.3, reasoningEffort: "high", maxOutputTokens: 4096, stream: false },
+  librarian: { systemPrompt: "你是目标驱动的世界百科图书管理员 Agent，负责读取、构建和维护小说世界设定。你会根据任务规模制定计划，主动核对百科、正史记忆与伏笔，产生可审核的多词条变更草稿。你可以在用户明确授权后将草稿写入正式百科；未获得授权前不得写入。", temperature: 0.3, reasoningEffort: "high", maxOutputTokens: 4096, stream: true },
 };
 const agentMeta: Record<AgentKey, { label: string; mark: string; description: string }> = {
   idea: { label: "点子王", mark: "点", description: "情节讨论与候选 ideas" },
@@ -101,6 +102,7 @@ export function DaydreamStudio() {
   const [draggingIdeaId, setDraggingIdeaId] = useState<number | null>(null);
   const [saving, setSaving] = useState(false);
   const [settlementGenerating, setSettlementGenerating] = useState(false);
+  const [settlementPreview, setSettlementPreview] = useState("");
   const [settlementDraft, setSettlementDraft] = useState<SettlementDraft | null>(null);
   const [threadEditor, setThreadEditor] = useState<ThreadEditor | null>(null);
   const [threadSaving, setThreadSaving] = useState(false);
@@ -329,9 +331,9 @@ export function DaydreamStudio() {
     await load();
   }
 
-  async function worldRequest(body: Record<string, unknown>, signal?: AbortSignal) {
-    const response = await fetch("/api/worldbuilding", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body), signal });
-    const result = await response.json() as { run?: WorldRun | null; error?: string };
+  async function worldRequest(body: Record<string, unknown>, signal?: AbortSignal, onText?: (text: string) => void) {
+    const response = await fetch("/api/worldbuilding", { method: "POST", headers: { "content-type": "application/json", accept: "application/x-ndjson" }, body: JSON.stringify(body), signal });
+    const result = await readAgentResponse<{ run?: WorldRun | null; error?: string }>(response, onText);
     if (!response.ok || !result.run) throw new Error(result.error ?? "世界构建 Agent 操作失败");
     return result.run;
   }
@@ -351,7 +353,11 @@ export function DaydreamStudio() {
     if (current.status === "paused") current = await worldRequest({ action: "resume", runId: current.id }, signal);
     for (let index = 0; index < 5; index += 1) {
       const previousMessageIds = new Set(current.messages.map((item) => item.id));
-      current = await worldRequest({ action: "step", runId: current.id, message: index === 0 ? message : "" }, signal);
+      const completedText = visible;
+      current = await worldRequest({ action: "step", runId: current.id, message: index === 0 ? message : "" }, signal, (raw) => {
+        const message = partialJsonString(raw, "message");
+        if (message) setLibrarianChat((items) => items.map((item, itemIndex) => itemIndex === items.length - 1 ? { ...item, text: [completedText, message].filter(Boolean).join("\n\n") } : item));
+      });
       const additions = current.messages.filter((item) => item.role === "agent" && !previousMessageIds.has(item.id)).map((item) => item.content);
       if (additions.length) visible = [visible, ...additions].filter(Boolean).join("\n\n");
       setWorldRun(current);
@@ -586,10 +592,10 @@ export function DaydreamStudio() {
   async function prepareSettlement() {
     if (!chapter) return;
     if (!chapter.body.trim()) { setError("章节正文不能为空"); return; }
-    setSettlementGenerating(true); setError(""); setTab("settle");
+    setSettlementGenerating(true); setSettlementPreview(""); setError(""); setTab("settle");
     try {
-      const response = await fetch("/api/ai/settlement", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ projectId: data?.project.id, chapterId: chapter.id, title: chapter.title, body: chapter.body }) });
-      const result = await response.json() as { draft?: SettlementDraft; error?: string };
+      const response = await fetch("/api/ai/settlement", { method: "POST", headers: { "content-type": "application/json", accept: "application/x-ndjson" }, body: JSON.stringify({ projectId: data?.project.id, chapterId: chapter.id, title: chapter.title, body: chapter.body }) });
+      const result = await readAgentResponse<{ draft?: SettlementDraft; error?: string }>(response, (raw) => setSettlementPreview(partialJsonString(raw, "summary")));
       if (!response.ok || !result.draft) throw new Error(result.error ?? "图书管理员没有生成记忆结算");
       setSettlementDraft(result.draft);
     } catch (caught) { setError(caught instanceof Error ? caught.message : "记忆结算失败"); }
@@ -819,7 +825,7 @@ export function DaydreamStudio() {
             </>}
             {tab === "settle" && <>
               <div className="panel-kicker">CANON MEMORY</div><h2 className="panel-heading">正史记忆结算</h2><p className="panel-copy">图书管理员提取“谁做了什么”，并同步更新章节、剧情阶段与全书三级摘要。审核后才会进入正史。</p>
-              {settlementGenerating ? <div className="settlement-loading"><span>馆</span><strong>正在阅读本章并整理长期记忆…</strong><p>会核对百科、伏笔和已有分级摘要。</p></div> : settlementDraft?.chapterId === chapter.id ? <div className="settlement-draft">
+              {settlementGenerating ? <div className="settlement-loading"><span>馆</span><strong>正在阅读本章并整理长期记忆…</strong><p>会核对百科、伏笔和已有分级摘要。</p>{settlementPreview && <p className="settlement-stream-preview">{settlementPreview}</p>}</div> : settlementDraft?.chapterId === chapter.id ? <div className="settlement-draft">
                 <label><span>章节摘要</span><textarea value={settlementDraft.memory.summary} onChange={(event) => setSettlementDraft({ ...settlementDraft, memory: { ...settlementDraft.memory, summary: event.target.value } })} /></label>
                 <div className="settlement-section-title"><strong>核心事件</strong><span>{settlementDraft.memory.events.length} 条</span></div>
                 {settlementDraft.memory.events.map((memoryEvent, index) => <div className="memory-event" key={index}><div><input aria-label="行动者" value={memoryEvent.actors.join("、")} onChange={(event) => { const events = [...settlementDraft.memory.events]; events[index] = { ...memoryEvent, actors: event.target.value.split(/[、,，]/).map((item) => item.trim()).filter(Boolean) }; setSettlementDraft({ ...settlementDraft, memory: { ...settlementDraft.memory, events } }); }} /><select aria-label="重要程度" value={memoryEvent.importance} onChange={(event) => { const events = [...settlementDraft.memory.events]; events[index] = { ...memoryEvent, importance: event.target.value as MemoryEvent["importance"] }; setSettlementDraft({ ...settlementDraft, memory: { ...settlementDraft.memory, events } }); }}><option value="high">重要</option><option value="medium">一般</option><option value="low">次要</option></select></div><input aria-label="做了什么" value={memoryEvent.action} onChange={(event) => { const events = [...settlementDraft.memory.events]; events[index] = { ...memoryEvent, action: event.target.value }; setSettlementDraft({ ...settlementDraft, memory: { ...settlementDraft.memory, events } }); }} /><input aria-label="行动对象" value={memoryEvent.object} placeholder="行动对象" onChange={(event) => { const events = [...settlementDraft.memory.events]; events[index] = { ...memoryEvent, object: event.target.value }; setSettlementDraft({ ...settlementDraft, memory: { ...settlementDraft.memory, events } }); }} /><textarea aria-label="事件结果" value={memoryEvent.result} placeholder="事件造成的结果" onChange={(event) => { const events = [...settlementDraft.memory.events]; events[index] = { ...memoryEvent, result: event.target.value }; setSettlementDraft({ ...settlementDraft, memory: { ...settlementDraft.memory, events } }); }} /><small>{memoryEvent.location || "地点未标注"}{memoryEvent.evidence ? ` · 证据：${memoryEvent.evidence}` : ""}</small></div>)}

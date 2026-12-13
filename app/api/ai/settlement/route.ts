@@ -1,8 +1,9 @@
 import { env } from "cloudflare:workers";
 import { extractJsonObject } from "../structuredJson";
+import { librarianParameters, librarianResponse, readLibrarianCompletion, type LibrarianSettings } from "../librarianCompletion";
 
 type Provider = { baseUrl: string; apiKey: string; defaultModel: string; librarianModel: string };
-type Agent = { systemPrompt: string; temperature: number; reasoningEffort: string; maxOutputTokens: number };
+type Agent = LibrarianSettings;
 const OPEN = "<CHAPTER_MEMORY_JSON>";
 const CLOSE = "</CHAPTER_MEMORY_JSON>";
 
@@ -91,7 +92,7 @@ export async function POST(request: Request) {
     if (!Number.isFinite(chapterId) || !Number.isFinite(projectId) || !body.trim()) return Response.json({ error: "章节正文不能为空" }, { status: 400 });
     const [provider, agent, project, chapter, codex, threads, memories, summaries] = await Promise.all([
       env.DB.prepare("SELECT base_url AS baseUrl, api_key AS apiKey, default_model AS defaultModel, librarian_model AS librarianModel FROM provider_settings WHERE id = 1").first<Provider>(),
-      env.DB.prepare("SELECT system_prompt AS systemPrompt, temperature, reasoning_effort AS reasoningEffort, max_output_tokens AS maxOutputTokens FROM agent_settings WHERE agent_key = 'librarian'").first<Agent>(),
+      env.DB.prepare("SELECT system_prompt AS systemPrompt, temperature, reasoning_effort AS reasoningEffort, max_output_tokens AS maxOutputTokens, stream FROM agent_settings WHERE agent_key = 'librarian'").first<Agent>(),
       env.DB.prepare("SELECT id, title, genre, premise FROM projects WHERE id = ?").bind(projectId).first(),
       env.DB.prepare("SELECT id, chapter_number AS chapterNumber, status FROM chapters WHERE id = ? AND project_id = ?").bind(chapterId, projectId).first<{ id: number; chapterNumber: number; status: string }>(),
       env.DB.prepare("SELECT category, name, summary, facts_json AS factsJson, source FROM codex_entries WHERE project_id = ? ORDER BY category, name LIMIT 120").bind(projectId).all(),
@@ -129,19 +130,26 @@ export async function POST(request: Request) {
       `【已有分级摘要】\n${JSON.stringify(summaries.results)}`, `【世界百科】\n${JSON.stringify(codex.results)}`,
       `【伏笔台账：仅用于识别推进，不得擅自揭晓】\n${JSON.stringify(threads.results)}`,
     ].join("\n\n");
-    const payload: Record<string, unknown> = { model, messages: [{ role: "system", content: `${agent.systemPrompt}\n\n${protocol}` }, { role: "system", content: context }, { role: "user", content: `为第 ${chapter.chapterNumber} 章《${title}》生成可审核的正史记忆结算。` }], temperature: Math.min(.4, Number(agent.temperature)), max_tokens: Number(agent.maxOutputTokens), stream: false };
+    const payload: Record<string, unknown> = { model, messages: [{ role: "system", content: `${agent.systemPrompt}\n\n${protocol}` }, { role: "system", content: context }, { role: "user", content: `为第 ${chapter.chapterNumber} 章《${title}》生成可审核的正史记忆结算。` }], ...librarianParameters(agent) };
     if (agent.reasoningEffort && agent.reasoningEffort !== "off") payload.reasoning_effort = agent.reasoningEffort;
     logId = (await env.DB.prepare("INSERT INTO ai_call_logs (project_id, agent_key, status, model, user_input, api_input_json) VALUES (?, 'librarian', 'running', ?, ?, ?) RETURNING id").bind(projectId, model, settlementLabel, JSON.stringify(payload, null, 2)).first<{ id: number }>())?.id ?? 0;
-    const call = (value: Record<string, unknown>) => fetch(completionUrl(provider.baseUrl), { method: "POST", headers: { "content-type": "application/json", ...(provider.apiKey ? { authorization: `Bearer ${provider.apiKey}` } : {}) }, body: JSON.stringify(value) });
-    let response = await call(payload); let usedPayload = payload;
-    if (!response.ok && response.status === 400 && "reasoning_effort" in payload) { usedPayload = { ...payload }; delete usedPayload.reasoning_effort; response = await call(usedPayload); }
-    if (!response.ok) throw new Error(`模型服务返回 ${response.status}：${(await response.text()).slice(0, 1200)}`);
-    const result = await response.json() as { choices?: { message?: { content?: string } }[]; error?: { message?: string } };
-    raw = result.choices?.[0]?.message?.content ?? "";
-    if (!raw) throw new Error(result.error?.message || "图书管理员没有返回内容");
-    const draft = parseDraft(raw, chapterId, chapter.chapterNumber);
-    if (logId) await env.DB.prepare("UPDATE ai_call_logs SET status = 'success', api_input_json = ?, output_text = ?, parsed_output_json = ?, duration_ms = ? WHERE id = ?").bind(JSON.stringify(usedPayload, null, 2), raw, JSON.stringify(draft, null, 2), Date.now() - started, logId).run();
-    return Response.json({ draft, logId });
+    return await librarianResponse(request, async (onDelta, signal) => {
+      try {
+        const call = (value: Record<string, unknown>) => fetch(completionUrl(provider.baseUrl), { method: "POST", headers: { "content-type": "application/json", ...(provider.apiKey ? { authorization: `Bearer ${provider.apiKey}` } : {}) }, body: JSON.stringify(value), signal });
+        let response = await call(payload); let usedPayload = payload;
+        if (!response.ok && response.status === 400 && "reasoning_effort" in payload) { usedPayload = { ...payload }; delete usedPayload.reasoning_effort; response = await call(usedPayload); }
+        if (!response.ok) throw new Error(`模型服务返回 ${response.status}：${(await response.text()).slice(0, 1200)}`);
+        raw = await readLibrarianCompletion(response, Boolean(usedPayload.stream), (delta) => { raw += delta; onDelta(delta); }, signal);
+        signal.throwIfAborted();
+        const draft = parseDraft(raw, chapterId, chapter.chapterNumber);
+        if (logId) await env.DB.prepare("UPDATE ai_call_logs SET status = 'success', api_input_json = ?, output_text = ?, parsed_output_json = ?, duration_ms = ? WHERE id = ?").bind(JSON.stringify(usedPayload, null, 2), raw, JSON.stringify(draft, null, 2), Date.now() - started, logId).run();
+        return { draft, logId };
+      } catch (error) {
+        const message = error instanceof Error ? error.message : "记忆结算失败";
+        if (logId) await env.DB.prepare("UPDATE ai_call_logs SET status = 'error', output_text = ?, error_message = ?, duration_ms = ? WHERE id = ?").bind(raw, message, Date.now() - started, logId).run().catch(() => undefined);
+        throw error;
+      }
+    });
   } catch (error) {
     const message = error instanceof Error ? error.message : "记忆结算失败";
     if (logId) await env.DB.prepare("UPDATE ai_call_logs SET status = 'error', output_text = ?, error_message = ?, duration_ms = ? WHERE id = ?").bind(raw, message, Date.now() - started, logId).run().catch(() => undefined);

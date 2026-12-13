@@ -1,8 +1,9 @@
 import { env } from "cloudflare:workers";
 import { normalizeCodexCategory } from "../../codexTaxonomy";
+import { librarianParameters, librarianResponse, readLibrarianCompletion, type LibrarianSettings } from "../ai/librarianCompletion";
 
 type Provider = { baseUrl: string; apiKey: string; defaultModel: string; librarianModel: string };
-type Agent = { systemPrompt: string; temperature: number; reasoningEffort: string; maxOutputTokens: number };
+type Agent = LibrarianSettings;
 type RunStatus = "running" | "waiting_user" | "checkpoint" | "paused" | "completed";
 const OPEN = "<WORLD_AGENT_JSON>";
 const CLOSE = "</WORLD_AGENT_JSON>";
@@ -58,13 +59,13 @@ function parseAgent(raw: string) {
   return { status, phase: String(value.phase ?? "世界构建").slice(0, 120), message: String(value.message ?? "已完成一步世界构建设计。").slice(0, 12000), questions: strings(value.questions, 8), decisions: strings(value.decisions, 100), plan, drafts };
 }
 
-async function runStep(runId: number, userMessage = "") {
+async function runStep(runId: number, userMessage: string, onDelta: (text: string) => void, signal: AbortSignal) {
   const state = await readRun(runId); if (!state) throw new Error("找不到世界构建任务");
   const projectId = Number(state.projectId);
   if (userMessage.trim()) await env.DB.prepare("INSERT INTO worldbuilding_messages (run_id, role, content) VALUES (?, 'user', ?)").bind(runId, userMessage.trim().slice(0, 16000)).run();
   const [provider, agent, project, codex, chapterMemory, tasks, drafts, messages] = await Promise.all([
     env.DB.prepare("SELECT base_url AS baseUrl, api_key AS apiKey, default_model AS defaultModel, librarian_model AS librarianModel FROM provider_settings WHERE id = 1").first<Provider>(),
-    env.DB.prepare("SELECT system_prompt AS systemPrompt, temperature, reasoning_effort AS reasoningEffort, max_output_tokens AS maxOutputTokens FROM agent_settings WHERE agent_key = 'librarian'").first<Agent>(),
+    env.DB.prepare("SELECT system_prompt AS systemPrompt, temperature, reasoning_effort AS reasoningEffort, max_output_tokens AS maxOutputTokens, stream FROM agent_settings WHERE agent_key = 'librarian'").first<Agent>(),
     env.DB.prepare("SELECT id, title, genre, premise FROM projects WHERE id = ?").bind(projectId).first(),
     env.DB.prepare("SELECT id, category, name, summary, facts_json AS factsJson, source FROM codex_entries WHERE project_id = ? ORDER BY category, name LIMIT 240").bind(projectId).all(),
     env.DB.prepare("SELECT chapter_number AS chapterNumber, summary, events_json AS eventsJson FROM chapter_memories WHERE project_id = ? ORDER BY chapter_number DESC LIMIT 40").bind(projectId).all(),
@@ -87,16 +88,17 @@ ${OPEN}
 ${CLOSE}
 计划必须始终返回完整最新版。需要用户回答时 status=waiting_user；形成一组可审核草稿时 status=checkpoint；纯问答或全部任务完成时 status=completed。`;
   const context = [`【任务目标】\n${state.goal}`, `【创作简报】\n${JSON.stringify(state.brief)}`, `【当前状态】\n${JSON.stringify({ phase: state.phase, stepCount: state.stepCount, decisions: state.decisions, questions: state.questions })}`, `【当前完整计划】\n${JSON.stringify(tasks.results)}`, `【百科草稿区】\n${JSON.stringify(drafts.results)}`, `【正式世界百科】\n${JSON.stringify(codex.results)}`, `【已确认章节记忆】\n${JSON.stringify(chapterMemory.results)}`, `【最近任务对话】\n${JSON.stringify(messages.results.reverse())}`].join("\n\n");
-  const payload: Record<string, unknown> = { model, messages: [{ role: "system", content: `${agent.systemPrompt}\n\n${protocol}` }, { role: "system", content: context }, { role: "user", content: userMessage.trim() || "继续执行计划中的下一项未完成任务。" }], temperature: Math.min(.65, Number(agent.temperature)), max_tokens: Number(agent.maxOutputTokens), stream: false };
+  const payload: Record<string, unknown> = { model, messages: [{ role: "system", content: `${agent.systemPrompt}\n\n${protocol}` }, { role: "system", content: context }, { role: "user", content: userMessage.trim() || "继续执行计划中的下一项未完成任务。" }], ...librarianParameters(agent) };
   if (agent.reasoningEffort && agent.reasoningEffort !== "off") payload.reasoning_effort = agent.reasoningEffort;
   const started = Date.now(); let logId = 0; let raw = "";
   try {
     logId = (await env.DB.prepare("INSERT INTO ai_call_logs (project_id, agent_key, status, model, user_input, api_input_json) VALUES (?, 'librarian', 'running', ?, ?, ?) RETURNING id").bind(projectId, model, userMessage || `世界构建 Agent 第 ${Number(state.stepCount) + 1} 步`, JSON.stringify(payload, null, 2)).first<{ id: number }>())?.id ?? 0;
-    const call = (body: Record<string, unknown>) => fetch(completionUrl(provider.baseUrl), { method: "POST", headers: { "content-type": "application/json", ...(provider.apiKey ? { authorization: `Bearer ${provider.apiKey}` } : {}) }, body: JSON.stringify(body) });
+    const call = (body: Record<string, unknown>) => fetch(completionUrl(provider.baseUrl), { method: "POST", headers: { "content-type": "application/json", ...(provider.apiKey ? { authorization: `Bearer ${provider.apiKey}` } : {}) }, body: JSON.stringify(body), signal });
     let response = await call(payload); let used = payload;
     if (!response.ok && response.status === 400 && "reasoning_effort" in payload) { used = { ...payload }; delete used.reasoning_effort; response = await call(used); }
     if (!response.ok) throw new Error(`模型服务返回 ${response.status}：${(await response.text()).slice(0, 1200)}`);
-    const body = await response.json() as { choices?: { message?: { content?: string } }[]; error?: { message?: string } }; raw = body.choices?.[0]?.message?.content ?? ""; if (!raw) throw new Error(body.error?.message || "图书管理员没有返回内容");
+    raw = await readLibrarianCompletion(response, Boolean(used.stream), (delta) => { raw += delta; onDelta(delta); }, signal);
+    signal.throwIfAborted();
     const result = parseAgent(raw); const previousDecisions = strings(state.decisions); const decisions = [...new Set([...previousDecisions, ...result.decisions])].slice(-300);
     let status = result.questions.length ? "waiting_user" as RunStatus : result.status;
     const nextStepCount = Number(state.stepCount) + 1;
@@ -140,7 +142,7 @@ export async function POST(request: Request) {
       return Response.json({ run: await readRun(created.id) });
     }
     const runId = Number(input.runId); if (!Number.isFinite(runId)) return Response.json({ error: "世界构建任务无效" }, { status: 400 });
-    if (action === "step") return Response.json({ run: await runStep(runId, String(input.message ?? "")) });
+    if (action === "step") return await librarianResponse(request, async (onDelta, signal) => ({ run: await runStep(runId, String(input.message ?? ""), onDelta, signal) }));
     if (action === "pause") { await env.DB.prepare("UPDATE worldbuilding_runs SET status = 'paused', updated_at = CURRENT_TIMESTAMP WHERE id = ?").bind(runId).run(); return Response.json({ run: await readRun(runId) }); }
     if (action === "resume") { await env.DB.prepare("UPDATE worldbuilding_runs SET status = 'running', questions_json = '[]', updated_at = CURRENT_TIMESTAMP WHERE id = ?").bind(runId).run(); return Response.json({ run: await readRun(runId) }); }
     if (action === "updateDraft") { const name = String(input.name ?? "未命名条目").slice(0, 120); const summary = String(input.summary ?? "").slice(0, 16000); const category = normalizeCodexCategory(String(input.category ?? "未分类").slice(0, 240), name, summary); const impact = String(input.impact ?? "").slice(0, 6000); await env.DB.prepare("UPDATE worldbuilding_drafts SET category = ?, name = ?, summary = ?, impact = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND run_id = ?").bind(category, name, summary, impact, Number(input.draftId), runId).run(); return Response.json({ run: await readRun(runId) }); }

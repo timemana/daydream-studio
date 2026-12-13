@@ -286,6 +286,7 @@ button { color: inherit; }
 .settlement-loading strong, .settlement-empty strong { font-size: 12px; }
 .settlement-loading p, .settlement-empty p { margin: 0; color: var(--muted); font-size: 10px; line-height: 1.6; }
 .settlement-draft { display: grid; gap: 12px; }
+.settlement-loading .settlement-stream-preview { width: 100%; margin-top: 12px; padding: 12px; border: 1px solid var(--line); border-radius: 9px; background: rgba(255,255,255,.5); color: #655950; font-size: 11px; line-height: 1.8; text-align: left; white-space: pre-wrap; }
 .settlement-draft > label > span, .settlement-section-title { display: flex; justify-content: space-between; margin-bottom: 5px; color: #817369; font-size: 9px; font-weight: 700; }
 .settlement-draft textarea, .settlement-draft input, .settlement-draft select { width: 100%; border: 1px solid var(--line); border-radius: 8px; outline: 0; background: rgba(255,255,255,.65); color: #514740; padding: 8px 9px; font-size: 10px; line-height: 1.55; }
 .settlement-draft textarea { min-height: 78px; resize: vertical; }
