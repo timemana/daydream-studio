@@ -117,6 +117,7 @@ button { color: inherit; }
 .tree-button.codex-leaf .tree-dot { flex: 0 0 7px; }
 .chapter-state { margin-left: auto; width: 6px; height: 6px; border-radius: 50%; background: #b9ab9d; }
 .chapter-state.canon { background: var(--sage); }
+.chapter-empty { margin-left: auto; flex: none; padding: 1px 5px; border: 1px solid #d5c9ba; border-radius: 5px; color: #766555; font-size: calc(10px + var(--nav-step)); font-weight: 400; }
 .sidebar-footer { margin: 22px 8px; padding: 12px; border-radius: 10px; background: rgba(255,255,255,.46); border: 1px solid var(--line); }
 .sidebar-footer strong { display: block; font-family: Georgia, serif; color: var(--brand); font-size: calc(18px + var(--type-step)); }
 .sidebar-footer span { color: var(--muted); font-size: calc(11px + var(--type-step)); }

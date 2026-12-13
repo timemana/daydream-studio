@@ -136,6 +136,82 @@ test("each automatic point only snapshots its own chapter and a manual point als
   assert.equal(rewritten.storySummaries.find(s=>s.level==="novel").summary,"章节10全书");
 });
 
+test("first checkpoint skips legacy blanks 38 and 48 but keeps their numbers on both forks of 57", async () => {
+  const { db, get, post } = await workspace();
+  const { projectId: id } = await post(0, "createProject", { title: "旧书空白章" });
+  db.sql.prepare("UPDATE chapters SET status='canon', body='第一章' WHERE project_id=?").run(id);
+  const insert = db.sql.prepare("INSERT INTO chapters(project_id,chapter_number,title,body,status) VALUES (?,?,?,?,?)");
+  const blanks = [38, 48];
+  for (let n = 2; n <= 57; n++) {
+    const body = n === 38 ? "" : n === 48 ? " \n\t　" : "正文" + n;
+    insert.run(id, n, "章" + n, body, blanks.includes(n) || n === 57 ? "draft" : "canon");
+  }
+  db.sql.prepare(`INSERT INTO chapter_memories(project_id,chapter_id,chapter_number,summary)
+    SELECT project_id,id,chapter_number,title FROM chapters WHERE project_id=? AND status='canon'`).run(id);
+  await post(id, "savePoint", { label: "确认前" });
+  const before = await get(id);
+  const current = before.chapters.at(-1);
+  await assert.rejects(post(id, "confirmChapter", settlement(before.chapters[37].id, "补写")), /之后已有正史/);
+  await post(id, "confirmChapter", settlement(current.id, "章57"));
+  const after = await get(id);
+  assert.deepEqual(after.chapters.slice(0, 56), before.chapters.slice(0, 56));
+  assert.deepEqual(after.points.filter(p => p.kind === "chapter").map(p => p.chapterNumber), [57]);
+  for (const mode of ["continue", "rewrite"]) {
+    const copy = await post(id, "forkBranch", { seq: after.points[0].seq, mode, name: mode });
+    const branch = await get(copy.projectId);
+    assert.deepEqual(branch.chapters.map(c => c.chapterNumber), Array.from({length: mode === "rewrite" ? 57 : 58}, (_, i) => i + 1));
+    assert.deepEqual(branch.chapters.filter(c => !c.body.trim() && c.chapterNumber < 57).map(c => c.chapterNumber), blanks);
+    assert.deepEqual(branch.chapters.filter(c => c.status === "draft").map(c => c.chapterNumber),
+      [...blanks, mode === "rewrite" ? 57 : 58]);
+    assert.equal(branch.chapterMemories.length, mode === "rewrite" ? 54 : 55);
+    assert.ok(!branch.chapterMemories.some(m => blanks.includes(m.chapterNumber)));
+  }
+});
+
+test("blank chapters between checkpoints keep their own blocks exactly once, including on rewrite", async () => {
+  const { get, post } = await workspace();
+  const { projectId: id, chapterId } = await post(0, "createProject", { title: "中间留白" });
+  await post(id, "confirmChapter", settlement(chapterId, "一"));
+  const { id: gap } = await post(id, "createChapter");
+  const { id: third } = await post(id, "createChapter");
+  const block = (chapterId, content) => post(id, "saveChapterIdeas", { chapterId, items: [{ kind: "manual", title: "想法", content }] });
+  await block(gap, "留白时的想法");
+  await block(third, "第三章想法");
+  await post(id, "confirmChapter", settlement(third, "三"));
+  const seq = (await get(id)).points[0].seq;
+  await block(gap, "后来修改");
+  const { id: fourth } = await post(id, "createChapter");
+  await post(id, "confirmChapter", settlement(fourth, "四"));
+  const last = (await get(id)).points[0].seq;
+  for (const [point, mode] of [[seq, "rewrite"], [last, "continue"]]) {
+    const copy = await post(id, "forkBranch", { seq: point, mode, name: mode });
+    const branch = await get(copy.projectId);
+    assert.deepEqual(branch.chapters.map(c => c.chapterNumber), mode === "rewrite" ? [1,2,3] : [1,2,3,4,5]);
+    assert.equal(branch.chapters[1].status, "draft");
+    assert.deepEqual(branch.chapterIdeas.filter(i => i.chapterId === branch.chapters[1].id).map(i => i.content), ["留白时的想法"]);
+    if (mode === "rewrite") {
+      assert.equal(branch.chapterIdeas.length, 1);
+      assert.equal(branch.chapters[2].body, "三正文");
+      await post(copy.projectId, "confirmChapter", settlement(branch.chapters[2].id, "新三"));
+    }
+  }
+});
+
+test("settlement identifies only earlier drafts with text and refuses a blank target", async () => {
+  const { db, get, post } = await workspace();
+  const { projectId: id, chapterId } = await post(0, "createProject", { title: "草稿顺序" });
+  await post(id, "createChapter");
+  const { id: third } = await post(id, "createChapter");
+  const { id: fourth } = await post(id, "createChapter");
+  db.sql.prepare("UPDATE chapters SET body='仍有正文' WHERE id IN (?,?)").run(chapterId, third);
+  await assert.rejects(post(id, "confirmChapter", settlement(fourth, "四")), /请先确认第 1、3 章的草稿/);
+  await assert.rejects(post(id, "confirmChapter", { ...settlement(chapterId, "一"), body: "\t　 \n" }), /正文不能为空/);
+  const unchanged = await get(id);
+  assert.equal(unchanged.points.length, 0);
+  assert.equal(unchanged.chapterMemories.length, 0);
+  assert.ok(unchanged.chapters.every(c => c.status === "draft"));
+});
+
 test("idea, author and settlement receive only the selected branch's earlier canon", async () => {
   const calls = [];
   const { get, post, load } = await workspace(async (_, options) => {

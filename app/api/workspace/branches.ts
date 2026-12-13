@@ -51,7 +51,7 @@ function mapThreads(source: string, project: string, restore: boolean) {
 }
 
 // Always include these statements in the same batch as the canon write.
-export function capture(projectId: number, kind: PointKind, label: string, number = 0) {
+export function capture(projectId: number, kind: PointKind, label: string, number = 0, skipped: number[] = []) {
   const db = env.DB;
   const point = db.prepare(`INSERT INTO branch_points(project_id, seq, kind, chapter_number, label)
     SELECT ?1, COALESCE(MAX(seq),0)+1, ?2, COALESCE(NULLIF(?3,0),
@@ -61,8 +61,19 @@ export function capture(projectId: number, kind: PointKind, label: string, numbe
     const child = chapterChildren.has(table);
     const c = child ? "c" : "t";
     const scoped = child || table === "chapters";
-    const filter = scoped && kind === "chapter" ? ` AND ${c}.chapter_number=?2`
-      : scoped && kind === "start" ? ` AND ${c}.status='canon' AND ${c}.chapter_number<?2` : "";
+    const params: (number | string)[] = [projectId];
+    let filter = "";
+    if (scoped && (kind === "chapter" || kind === "start")) {
+      params.push(number);
+      const scope = kind === "chapter" ? `${c}.chapter_number=?2` : `${c}.status='canon' AND ${c}.chapter_number<?2`;
+      // Blank drafts keep their place and writing blocks, never canon records.
+      if (skipped.length && (table === "chapters" || table === "chapter_ideas")) {
+        params.push(JSON.stringify(skipped));
+        filter = ` AND ((${scope}) OR (${c}.status='draft' AND ${c}.chapter_number IN (SELECT value FROM json_each(?3))))`;
+      } else {
+        filter = ` AND ${scope}`;
+      }
+    }
     const fields = columns[table].split(" ").map((key) => {
       const value = key === "thread_updates_json" ? mapThreads("t.thread_updates_json", "?1", false) : `t.${key}`;
       return `'${key}', ${value}`;
@@ -71,7 +82,7 @@ export function capture(projectId: number, kind: PointKind, label: string, numbe
       SELECT ?1, (SELECT MAX(seq) FROM branch_points WHERE project_id=?1), '${table}', ${scoped ? c + ".chapter_number" : "0"},
         json_object(${fields.join(", ")})
       FROM ${table} t ${child ? "JOIN chapters c ON c.id=t.chapter_id" : ""}
-      WHERE t.project_id=?1${filter} ORDER BY t.id`).bind(projectId, ...(scoped && (kind === "chapter" || kind === "start") ? [number] : []));
+      WHERE t.project_id=?1${filter} ORDER BY t.id`).bind(...params);
   });
   return [point, ...rows];
 }
@@ -121,8 +132,8 @@ function restoreRecords(table: Table, project: string, seq: number, full: boolea
     const value = `json_extract(r.payload,'$.${key}')`;
     return key === "thread_updates_json" ? mapThreads(value, project, true) : value;
   });
-  // The initial checkpoint holds legacy canon. Each subsequent automatic
-  // checkpoint adds exactly one chapter. Named saves include drafts as well.
+  // The initial checkpoint holds legacy canon. It and each new chapter
+  // include any intervening blank drafts once. Named saves hold all drafts.
   const condition = scoped && !full
     ? `(p.kind='chapter' OR p.seq=(SELECT MAX(seq) FROM branch_points WHERE project_id=${project} AND kind='start'))`
     : "r.seq=?1";
@@ -162,9 +173,17 @@ async function fork(branch: Branch, seq: number, mode: string, name: string, not
     ...tables.map((table) => restoreRecords(table, next, cutoff, full)),
   ];
   if (rewrite) {
+    // This point includes blanks between the previous checkpoint and the
+    // rewrite target. Only the target loses its existing writing blocks.
     batch.push(db.prepare(`INSERT INTO chapters(project_id,chapter_number,title,body,status,word_count)
       SELECT ${next},chapter_number,json_extract(payload,'$.title'),json_extract(payload,'$.body'),'draft',json_extract(payload,'$.word_count')
       FROM point_records WHERE project_id=? AND seq=? AND kind='chapters'`).bind(source, seq));
+    const keys = columns.chapter_ideas.split(" ");
+    batch.push(db.prepare(`INSERT INTO chapter_ideas(project_id,chapter_id,${keys.join(",")})
+      SELECT ${next},c.id,${keys.map(key => `json_extract(r.payload,'$.${key}')`).join(",")}
+      FROM point_records r JOIN chapters c ON c.project_id=${next} AND c.chapter_number=r.chapter_number
+      WHERE r.project_id=? AND r.seq=? AND r.kind='chapter_ideas' AND r.chapter_number<? ORDER BY r.id`)
+      .bind(source, seq, point.chapterNumber));
   } else if (!full) {
     batch.push(db.prepare(`INSERT INTO chapters(project_id,chapter_number,title) VALUES (${next},?,?)`)
       .bind(point.chapterNumber + 1, `第${point.chapterNumber + 1}章`));

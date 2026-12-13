@@ -1,4 +1,5 @@
 import { env } from "cloudflare:workers";
+import { type ChapterForOrder, isBlankDraft, settlementOrderError } from "../../chapterOrder";
 import { normalizeCodexCategory } from "../../codexTaxonomy";
 
 import { branchSchema, capture, branchAction, registerBooks, storyInfo } from "./branches";
@@ -195,6 +196,7 @@ export async function POST(request: Request) {
 
     if (action === "confirmChapter") {
       const body = String(input.body ?? "");
+      if (!body.trim()) return Response.json({ error: "章节正文不能为空" }, { status: 400 });
       const chapterId = Number(input.chapterId);
       const title = String(input.title ?? "未命名章节");
       const memory = input.memory && typeof input.memory === "object" ? input.memory as Record<string, unknown> : null;
@@ -204,9 +206,17 @@ export async function POST(request: Request) {
       const chapterRow = await db.prepare("SELECT chapter_number AS chapterNumber FROM chapters WHERE id = ? AND project_id = ?").bind(chapterId, projectId).first<{ chapterNumber: number }>();
       if (!chapterRow) return Response.json({ error: "找不到当前章节" }, { status: 404 });
       const previous = await db.prepare("SELECT MAX(chapter_number) AS last FROM branch_points WHERE project_id=? AND kind='chapter'").bind(projectId).first<{last:number|null}>();
-      if ((previous?.last ?? 0) >= chapterRow.chapterNumber || await db.prepare("SELECT 1 FROM chapters WHERE project_id=? AND ((chapter_number<? AND status<>'canon') OR (chapter_number>? AND status='canon'))").bind(projectId, chapterRow.chapterNumber, chapterRow.chapterNumber).first()) {
+      const last = previous?.last ?? 0;
+      if (last >= chapterRow.chapterNumber) {
         return Response.json({ error: "请按章节顺序确认正史。修改已确认的剧情请从回溯点重写。" }, { status: 409 });
       }
+      const { results: neighbors } = await db.prepare(`SELECT chapter_number AS chapterNumber, status,
+        CASE WHEN status='canon' THEN '' ELSE body END AS body FROM chapters
+        WHERE project_id=?1 AND ((chapter_number<?2 AND status<>'canon') OR (chapter_number>?2 AND status='canon'))`)
+        .bind(projectId, chapterRow.chapterNumber).all<ChapterForOrder>();
+      const orderError = settlementOrderError(neighbors, chapterRow.chapterNumber);
+      if (orderError) return Response.json({ error: orderError }, { status: 409 });
+      const skipped = neighbors.filter(c => c.chapterNumber > last && isBlankDraft(c)).map(c => c.chapterNumber);
       const summary = String(memory.summary ?? "").trim().slice(0, 12000);
       if (!summary) return Response.json({ error: "章节摘要不能为空" }, { status: 400 });
       const json = (value: unknown, limit = 100) => JSON.stringify(Array.isArray(value) ? value.slice(0, limit) : []);
@@ -240,7 +250,7 @@ export async function POST(request: Request) {
           : db.prepare("UPDATE plot_threads SET status = ?, last_advanced_chapter = ? WHERE id = ? AND project_id = ?").bind(status, chapterRow.chapterNumber, threadId, projectId)];
       });
       await db.batch([
-        ...(!previous?.last ? capture(projectId, "start", "首章结算前", chapterRow.chapterNumber) : []),
+        ...(!last ? capture(projectId, "start", "首章结算前", chapterRow.chapterNumber, skipped) : []),
         db.prepare("UPDATE chapters SET title = ?, body = ?, status = 'canon', word_count = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND project_id = ?").bind(title, body, body.replace(/\s/g, "").length, chapterId, projectId),
         db.prepare("INSERT INTO canon_changes (project_id, chapter_id, change_type, description, evidence) VALUES (?, ?, '章节确认', ?, ?)").bind(projectId, chapterId, `《${title}》已确认进入正史`, body.slice(-160)),
         db.prepare(`INSERT INTO chapter_memories (project_id, chapter_id, chapter_number, summary, events_json, entities_json, state_changes_json, knowledge_changes_json, thread_updates_json, unresolved_json, keywords_json, search_text)
@@ -256,7 +266,7 @@ export async function POST(request: Request) {
           ON CONFLICT(project_id, level, group_key) DO UPDATE SET end_chapter = excluded.end_chapter, summary = excluded.summary, entities_json = excluded.entities_json, keywords_json = excluded.keywords_json, updated_at = CURRENT_TIMESTAMP`)
           .bind(projectId, chapterRow.chapterNumber, String(novel.summary ?? "").slice(0, 30000), json(novel.entities), json(novel.keywords)),
         ...threadChanges,
-        ...capture(projectId, "chapter", title, chapterRow.chapterNumber),
+        ...capture(projectId, "chapter", title, chapterRow.chapterNumber, last ? skipped : []),
       ]);
       return Response.json({ ok: true });
     }

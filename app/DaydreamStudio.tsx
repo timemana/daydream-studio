@@ -2,6 +2,7 @@
 
 import { type ChangeEvent, useEffect, useEffectEvent, useMemo, useRef, useState } from "react";
 import { BranchDialog, type StoryBranch, type StoryPoint } from "./BranchDialog";
+import { isBlankDraft, settlementOrderError } from "./chapterOrder";
 import { WorldbuilderStudio } from "./WorldbuilderStudio";
 import { partialJsonString, readAgentResponse } from "./aiStream";
 import { CODEX_ROOTS, CODEX_ROOT_ICONS } from "./codexTaxonomy";
@@ -688,12 +689,8 @@ export function DaydreamStudio() {
 
   async function prepareSettlement() {
     if (!chapter || generating || repairing || settlementGenerating) return;
-    if (data?.chapters.some((c) => c.chapterNumber < chapter.chapterNumber && c.status !== "canon")) {
-      setError("请先确认前面的草稿，避免回溯点缺少前文。"); return;
-    }
-    if (data?.chapters.some((c) => c.chapterNumber > chapter.chapterNumber && c.status === "canon")) {
-      setError("本章之后已有正史，无法精确还原当时的百科和线索。可以从现有存档开启分支。"); return;
-    }
+    const orderError = settlementOrderError(data?.chapters ?? [], chapter.chapterNumber);
+    if (orderError) { setError(orderError); return; }
     if (!chapter.body.trim()) { setError("章节正文不能为空"); return; }
     setSettlementGenerating(true); setSettlementPreview(""); setError(""); setTab("settle");
     try {
@@ -854,7 +851,9 @@ export function DaydreamStudio() {
             const checkpoint = data.points.find((p) => p.kind === "chapter" && p.chapterNumber === item.chapterNumber);
             return <div className="chapter-row" key={item.id}>
               <button disabled={navigatingBlocked} className={`tree-button ${!activeCodexId && activeChapterId === item.id ? "active" : ""}`} onClick={() => selectChapter(item.id)}>
-                <span>{String(item.chapterNumber).padStart(2, "0")}</span>{item.title}<span className={`chapter-state ${item.status}`} />
+                <span>{String(item.chapterNumber).padStart(2, "0")}</span>{item.title}
+                {isBlankDraft(item) ? <span className="chapter-empty" title="结算后续章节时会自动跳过">空白</span>
+                  : <span className={`chapter-state ${item.status}`} />}
               </button>
               {checkpoint && <button className="point-link" disabled={navigatingBlocked} aria-label={`回溯第 ${item.chapterNumber} 章`} title="重写本章或从章末续写" onClick={() => setBranchDialog(checkpoint)}>↶</button>}
             </div>;
