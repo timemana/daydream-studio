@@ -1,0 +1,1 @@
+ALTER TABLE `chapter_ideas` ADD `kind` text DEFAULT 'idea' NOT NULL;
