@@ -1,113 +1,85 @@
-# 白日梦
+# 白日梦 · Daydream Studio
 
-面向长篇小说创作的人机协作工作台，基于
-[vinext](https://github.com/cloudflare/vinext)、Cloudflare D1 和 Drizzle 构建。
+白日梦是一款给长篇小说作者用的 AI 写作工作台。你可以先讨论情节，等方向明确了再生成章节脉络。写完一章，审核哪些事件、人物变化和伏笔要留给下一章。想试试另一个结局时，从前面的章节开一条分支，两版故事可以同时保留。
 
-## Prerequisites
+[本地部署](#本地部署) · [连接模型](#连接模型) · [私有托管](#私有托管) · [数据与备份](#数据与备份) · [更新记录](CHANGELOG.md)
 
-- Node.js `>=22.13.0`
+## 从一个点子到一章小说
 
-## Quick Start
+| 创作阶段 | 可以做什么 |
+| --- | --- |
+| 构思 | 和「点子王」自由讨论。需要时点击「提炼候选点子」或「生成章节脉络」，在写作台直接修改结果。 |
+| 写作 | 整理写作块，自己写正文，或让「作者 AI」根据前文和设定起草、修缮段落。 |
+| 管理设定 | 在世界百科中维护人物、地点和规则。通过核心线索台账查看伏笔进度和预计回收时间。 |
+| 确认章节 | 「图书管理员」整理章节记忆、阶段摘要和线索变化。审核后确认进入正史，并自动生成回溯点。 |
+| 尝试另一条路线 | 选择从章末续写，或带着原稿重写这一章。新分支有独立的正文、百科和记忆，也可以手动存档。 |
+
+例如，想试试“侦探在第八章就说出真相”会怎样，可以从第八章的回溯点选择重写。新分支会带入第八章原稿，百科和剧情记忆回到确认这一章之前。原来的第九章和结局仍留在原分支。
+
+## 本地部署
+
+推荐每位作者在自己的电脑上运行一份。安装 [Node.js](https://nodejs.org/) 和 npm，建议使用 **Node.js 24**。本地开发会自动创建模拟的 Cloudflare D1 数据库，无需注册云账户。浏览示例和手动写作无需模型密钥。
+
+**下载源码**。可以在 GitHub 点击 **Code → Download ZIP**，解压到长期使用的目录，在包含 `package.json` 的文件夹里打开终端。如果使用 Git，执行以下命令即可获取源码并进入目录。
 
 ```bash
-npm install
-npm run dev
-npm run build
+git clone https://github.com/timemana/daydream-studio.git
+cd daydream-studio
 ```
 
-On Windows, double-click `打开白日梦.cmd` to start the local site when needed
-and open it in the default browser. The launcher also verifies server-side
-access to the configured model service. If an existing development server is
-reachable locally but has no external network access, the launcher replaces
-that project process with one started from the Windows desktop environment.
+**安装并启动**。两种下载方式都执行以下命令。
 
-This starter does not use `wrangler.jsonc`.
-
-## Included Shape
-
-- edit site code under `app/`
-- `.openai/hosting.json` declares optional Sites D1 and R2 bindings
-- `vite.config.ts` simulates declared bindings for local development
-- `db/schema.ts` starts intentionally empty
-- `examples/d1/` contains an optional D1 example surface
-- `drizzle.config.ts` supports local migration generation when needed
-
-## Workspace Auth Headers
-
-Signed-in visitors receive both `oai-authenticated-user-id` and `oai-authenticated-user-email`. Private Sites require every visitor to sign in; public Sites may also have anonymous visitors, for whom neither header is present.
-
-The user ID is stable for the same user on the same Site and different across Sites. Email and name are intended for display or contact purposes.
-
-SIWC-authenticated workspace sites may also receive
-`oai-authenticated-user-full-name` when the user's SIWC profile has a non-empty
-`name` claim. The full-name value is percent-encoded UTF-8 and is accompanied by
-`oai-authenticated-user-full-name-encoding: percent-encoded-utf-8`.
-
-Treat the full name as optional and fall back to email when it is absent:
-
-```tsx
-import { headers } from "next/headers";
-
-export default async function Home() {
-  const requestHeaders = await headers();
-  const userId = requestHeaders.get("oai-authenticated-user-id");
-  const email = requestHeaders.get("oai-authenticated-user-email");
-  const encodedFullName = requestHeaders.get("oai-authenticated-user-full-name");
-  const fullName =
-    encodedFullName &&
-    requestHeaders.get("oai-authenticated-user-full-name-encoding") ===
-      "percent-encoded-utf-8"
-      ? decodeURIComponent(encodedFullName)
-      : null;
-
-  const displayName = fullName ?? email;
-  // ...
-}
+```bash
+npm ci
+npm run dev -- --hostname 127.0.0.1
 ```
 
-## Optional Dispatch-Owned ChatGPT Sign-In
+打开 [http://127.0.0.1:3000](http://127.0.0.1:3000)，以终端打印的地址为准。第一次看到示例小说《雾城来信》即表示数据库初始化成功。点击左上角书名，选择「新建小说」开始写作。
 
-Import the ready-to-use helpers from `app/chatgpt-auth.ts` when the site needs
-optional or required ChatGPT sign-in:
+- 保持终端运行，按 `Ctrl+C` 停止。下次在原目录运行第二条命令即可。
+- 端口被占用时，在启动命令末尾加上 `--port 3010`，然后访问 `http://127.0.0.1:3010`。
+- Windows 用户可以在命令提示符中运行上述命令。若 PowerShell 提示禁止运行 `npm.ps1`，将命令中的 `npm` 换成 `npm.cmd`。
+- Windows 的 `打开白日梦.cmd` 会检查已保存的模型连接，且按默认路径 `C:\Program Files\nodejs\node.exe` 查找 Node.js。请先用终端完成首次启动和模型配置。
 
-- Use `getChatGPTUser()` for optional signed-in UI.
-- Use `requireChatGPTUser(returnTo)` for server-rendered pages that should send
-  anonymous visitors through Sign in with ChatGPT.
-- Use `chatGPTSignInPath(returnTo)` and `chatGPTSignOutPath(returnTo)` for
-  browser links or actions.
-- Pass a same-origin relative `returnTo` path for the destination after sign-in
-  or sign-out. The helper validates and safely encodes it.
-- Mark protected pages with `export const dynamic = "force-dynamic"` because
-  they depend on per-request identity headers.
+## 连接模型
 
-Dispatch owns `/signin-with-chatgpt`, `/signout-with-chatgpt`, `/callback`, the
-OAuth cookies, and identity header injection. Do not implement app routes for
-those reserved paths. Routes that do not import and call the helper remain
-anonymous-compatible.
+1. 打开「设置 → 连接与模型」，填写服务名称和服务商提供的 Base URL，例如 `https://example.com/v1`。这是格式示例，请换成你信任的服务地址。不要在末尾加 `/chat/completions`。
+2. 填入自己的 API Key，点击「测试并获取模型」。运行在 `localhost` 或 `127.0.0.1` 上的免密模型服务可留空。
+3. 选择默认模型，点击「保存设置」。可以为点子王、作者 AI 和图书管理员分别选择模型，在「系统提示词与参数」里调整各自的生成方式。
 
-SIWC establishes identity only; it does not prove workspace membership. Use the
-Sites hosting platform's access policy controls for workspace-wide restrictions,
-or enforce explicit server-side membership or allowlist checks.
+服务需要兼容 OpenAI 的 `GET /models` 和 `POST /chat/completions`。如果获取模型失败，先核对地址前缀、密钥和模型列表权限。更换服务商时请同时输入对应的新密钥，留空会沿用之前保存的密钥。
 
-Use SIWC for account pages, user-specific dashboards, saved records, and write
-actions tied to the current ChatGPT user. Leave public content anonymous.
+## 私有托管
 
-## Useful Commands
+白日梦使用服务端 API 和 D1，无法仅靠 GitHub Pages 托管。当前同一个实例内的作品、日志和模型设置由所有能访问它的人共享。**请把在线实例设为仅自己可访问，避免公开开发服务器。** 分享给朋友时，发送本仓库链接，让每个人部署自己的副本。
 
-- `npm run dev`: start local development
-- `npm run build`: verify the vinext build output
-- `npm test`: build the starter and verify its rendered loading skeleton
-- `npm run db:generate`: generate Drizzle migrations after schema changes
+如果你的环境支持 ChatGPT Sites，可在有 Sites 工具的工作区打开一份干净的源码，要求创建新的私有 Site。可以直接复制下面这段话。
 
-## Development Discipline
+> 请将本项目部署为一个新的、仅我可访问的 ChatGPT Site。使用独立的 D1 数据库，绑定名为 DB。在托管副本的 .openai/hosting.json 中使用新项目的 project_id，保留 d1 绑定。运行构建和测试，打包 Worker、静态资源和 drizzle 迁移后发布。不要上传本地数据库、写作资料、日志或密钥。
+
+部署后检查访问权限，打开工作台确认示例书可以加载，再在新实例里配置模型。云端和本地数据库相互独立，云端的 `localhost` 无法连接你电脑上的模型。
+
+## 数据与备份
+
+- 本地运行时，作品、分支、模型密钥和调用日志保存在项目的 `.wrangler/` 运行数据中。密钥按原文存入数据库。请保护好该目录和备份。
+- 调用 AI 时，应用会把相关正文、对话和设定发送给所选模型服务。日志也可能包含这些内容。分享截图、排错信息前请先检查。
+- 可以把当前分支正文导出为 TXT 或 Markdown，世界百科可单独导出。保留完整分支和回溯记录时，请先停服，再把整个 `.wrangler/` 目录备份到项目之外的私密位置。
+- 更换电脑、重新解压或升级前先备份。请勿把整个工作目录打包发给他人。仓库忽略了本地运行目录和根目录下的 `exports/`、`manuscripts/`、`private/`，其他位置的个人文件仍需自行检查。
+
+## 参与开发
+
+项目使用 React、TypeScript、[vinext](https://github.com/cloudflare/vinext)、Cloudflare D1 和 Drizzle。界面与 API 位于 `app/`，Worker 入口为 `worker/index.ts`，数据库定义和迁移位于 `db/` 与 `drizzle/`。
+
+| 命令 | 用途 |
+| --- | --- |
+| `npm test` | 构建并执行自动化测试，测试使用模拟模型和隔离数据 |
+| `npm run build` | 单独构建，产物位于 `dist/` |
+| `npm run db:generate` | 修改数据库定义后生成 Drizzle 迁移 |
+
+### 维护约定
 
 - 每个用户可感知的功能、修复或行为变化，都在 [CHANGELOG.md](CHANGELOG.md) 的 `Unreleased` 下记录。
 - 发布时把 `Unreleased` 内容移动到带日期的版本段，并在其下重新创建空的 `Unreleased`。
 - 会长期影响数据模型、正史边界或多个 AI 流程的决定，记录在 [docs/adr](docs/adr/README.md)。
 - 数据库结构变化必须同时更新运行时建表逻辑、`db/schema.ts` 和 Drizzle migration。
 - 完成一次迭代前至少运行 `npm run build` 和相关测试；若存在已知未通过项，在交付说明中明确记录。
-
-## Learn More
-
-- [vinext Documentation](https://github.com/cloudflare/vinext)
-- [Drizzle D1 Guide](https://orm.drizzle.team/docs/get-started/d1-new)

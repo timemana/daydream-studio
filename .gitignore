@@ -60,3 +60,14 @@ yarn-error.log*
 
 # TypeScript incremental build output
 *.tsbuildinfo
+
+# Personal writing, model credentials and local deployment archives
+/exports/
+/manuscripts/
+/private/
+*.key
+*.p12
+*.pfx
+*.tar
+*.tar.gz
+*.zip
